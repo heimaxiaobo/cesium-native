@@ -20,8 +20,14 @@
 
 #include <fmt/format.h>
 #include <spdlog/fwd.h>
+#include <spdlog/spdlog.h>
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <optional>
 #include <span>
@@ -37,6 +43,350 @@ using namespace CesiumGltfReader;
 using namespace CesiumUtility;
 
 namespace CesiumRasterOverlays {
+
+using TileMd5CallbackC =
+    int (*)(const char* md5, int x, int y, int z, const char* url, unsigned char* buffer, int size);
+
+namespace {
+
+TileMd5CallbackC g_tileMd5Callback = nullptr;
+
+std::string computeMd5Hex(std::span<const std::byte> data) {
+  struct Md5State {
+    uint32_t a = 0x67452301u;
+    uint32_t b = 0xefcdab89u;
+    uint32_t c = 0x98badcfeu;
+    uint32_t d = 0x10325476u;
+    uint64_t totalBits = 0;
+    std::array<std::byte, 64> buffer{};
+    size_t bufferSize = 0;
+  } state;
+
+  auto leftRotate = [](uint32_t x, uint32_t c) {
+    return (x << c) | (x >> (32 - c));
+  };
+
+  auto processBlock = [&](const std::byte* block) {
+    uint32_t M[16];
+    for (int i = 0; i < 16; ++i) {
+      const uint8_t* p = reinterpret_cast<const uint8_t*>(block + i * 4);
+      M[i] = uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) |
+             (uint32_t(p[3]) << 24);
+    }
+
+    uint32_t a = state.a;
+    uint32_t b = state.b;
+    uint32_t c = state.c;
+    uint32_t d = state.d;
+
+    auto F = [](uint32_t x, uint32_t y, uint32_t z) { return (x & y) | (~x & z); };
+    auto G = [](uint32_t x, uint32_t y, uint32_t z) { return (x & z) | (y & ~z); };
+    auto H = [](uint32_t x, uint32_t y, uint32_t z) { return x ^ y ^ z; };
+    auto I = [](uint32_t x, uint32_t y, uint32_t z) { return y ^ (x | ~z); };
+
+    auto step = [&](auto func, uint32_t& aRef, uint32_t bRef, uint32_t cRef,
+                    uint32_t dRef, uint32_t m, uint32_t s, uint32_t t) {
+      aRef = bRef + leftRotate(aRef + func(bRef, cRef, dRef) + m + t, s);
+    };
+
+    step(F, a, b, c, d, M[0], 7, 0xd76aa478u);
+    step(F, d, a, b, c, M[1], 12, 0xe8c7b756u);
+    step(F, c, d, a, b, M[2], 17, 0x242070dbu);
+    step(F, b, c, d, a, M[3], 22, 0xc1bdceeeu);
+    step(F, a, b, c, d, M[4], 7, 0xf57c0fafu);
+    step(F, d, a, b, c, M[5], 12, 0x4787c62au);
+    step(F, c, d, a, b, M[6], 17, 0xa8304613u);
+    step(F, b, c, d, a, M[7], 22, 0xfd469501u);
+    step(F, a, b, c, d, M[8], 7, 0x698098d8u);
+    step(F, d, a, b, c, M[9], 12, 0x8b44f7afu);
+    step(F, c, d, a, b, M[10], 17, 0xffff5bb1u);
+    step(F, b, c, d, a, M[11], 22, 0x895cd7beu);
+    step(F, a, b, c, d, M[12], 7, 0x6b901122u);
+    step(F, d, a, b, c, M[13], 12, 0xfd987193u);
+    step(F, c, d, a, b, M[14], 17, 0xa679438eu);
+    step(F, b, c, d, a, M[15], 22, 0x49b40821u);
+
+    step(G, a, b, c, d, M[1], 5, 0xf61e2562u);
+    step(G, d, a, b, c, M[6], 9, 0xc040b340u);
+    step(G, c, d, a, b, M[11], 14, 0x265e5a51u);
+    step(G, b, c, d, a, M[0], 20, 0xe9b6c7aau);
+    step(G, a, b, c, d, M[5], 5, 0xd62f105du);
+    step(G, d, a, b, c, M[10], 9, 0x02441453u);
+    step(G, c, d, a, b, M[15], 14, 0xd8a1e681u);
+    step(G, b, c, d, a, M[4], 20, 0xe7d3fbc8u);
+    step(G, a, b, c, d, M[9], 5, 0x21e1cde6u);
+    step(G, d, a, b, c, M[14], 9, 0xc33707d6u);
+    step(G, c, d, a, b, M[3], 14, 0xf4d50d87u);
+    step(G, b, c, d, a, M[8], 20, 0x455a14edu);
+    step(G, a, b, c, d, M[13], 5, 0xa9e3e905u);
+    step(G, d, a, b, c, M[2], 9, 0xfcefa3f8u);
+    step(G, c, d, a, b, M[7], 14, 0x676f02d9u);
+    step(G, b, c, d, a, M[12], 20, 0x8d2a4c8au);
+
+    step(H, a, b, c, d, M[5], 4, 0xfffa3942u);
+    step(H, d, a, b, c, M[8], 11, 0x8771f681u);
+    step(H, c, d, a, b, M[11], 16, 0x6d9d6122u);
+    step(H, b, c, d, a, M[14], 23, 0xfde5380cu);
+    step(H, a, b, c, d, M[1], 4, 0xa4beea44u);
+    step(H, d, a, b, c, M[4], 11, 0x4bdecfa9u);
+    step(H, c, d, a, b, M[7], 16, 0xf6bb4b60u);
+    step(H, b, c, d, a, M[10], 23, 0xbebfbc70u);
+    step(H, a, b, c, d, M[13], 4, 0x289b7ec6u);
+    step(H, d, a, b, c, M[0], 11, 0xeaa127fau);
+    step(H, c, d, a, b, M[3], 16, 0xd4ef3085u);
+    step(H, b, c, d, a, M[6], 23, 0x04881d05u);
+    step(H, a, b, c, d, M[9], 4, 0xd9d4d039u);
+    step(H, d, a, b, c, M[12], 11, 0xe6db99e5u);
+    step(H, c, d, a, b, M[15], 16, 0x1fa27cf8u);
+    step(H, b, c, d, a, M[2], 23, 0xc4ac5665u);
+
+    step(I, a, b, c, d, M[0], 6, 0xf4292244u);
+    step(I, d, a, b, c, M[7], 10, 0x432aff97u);
+    step(I, c, d, a, b, M[14], 15, 0xab9423a7u);
+    step(I, b, c, d, a, M[5], 21, 0xfc93a039u);
+    step(I, a, b, c, d, M[12], 6, 0x655b59c3u);
+    step(I, d, a, b, c, M[3], 10, 0x8f0ccc92u);
+    step(I, c, d, a, b, M[10], 15, 0xffeff47du);
+    step(I, b, c, d, a, M[1], 21, 0x85845dd1u);
+    step(I, a, b, c, d, M[8], 6, 0x6fa87e4fu);
+    step(I, d, a, b, c, M[15], 10, 0xfe2ce6e0u);
+    step(I, c, d, a, b, M[6], 15, 0xa3014314u);
+    step(I, b, c, d, a, M[13], 21, 0x4e0811a1u);
+    step(I, a, b, c, d, M[4], 6, 0xf7537e82u);
+    step(I, d, a, b, c, M[11], 10, 0xbd3af235u);
+    step(I, c, d, a, b, M[2], 15, 0x2ad7d2bbu);
+    step(I, b, c, d, a, M[9], 21, 0xeb86d391u);
+
+    state.a += a;
+    state.b += b;
+    state.c += c;
+    state.d += d;
+  };
+
+  auto update = [&](std::span<const std::byte> input) {
+    state.totalBits += uint64_t(input.size()) * 8u;
+
+    size_t offset = 0;
+    if (state.bufferSize > 0) {
+      size_t toCopy = std::min(input.size(), state.buffer.size() - state.bufferSize);
+      std::memcpy(state.buffer.data() + state.bufferSize, input.data(), toCopy);
+      state.bufferSize += toCopy;
+      offset += toCopy;
+      if (state.bufferSize == state.buffer.size()) {
+        processBlock(state.buffer.data());
+        state.bufferSize = 0;
+      }
+    }
+
+    for (; offset + 64 <= input.size(); offset += 64) {
+      processBlock(input.data() + offset);
+    }
+
+    size_t remaining = input.size() - offset;
+    if (remaining > 0) {
+      std::memcpy(state.buffer.data(), input.data() + offset, remaining);
+      state.bufferSize = remaining;
+    }
+  };
+
+  update(data);
+
+  std::array<std::byte, 64> padding{};
+  padding[0] = std::byte{0x80};
+  size_t paddingSize = (state.bufferSize < 56) ? (56 - state.bufferSize)
+                                               : (120 - state.bufferSize);
+  update(std::span<const std::byte>(padding.data(), paddingSize));
+
+  std::array<std::byte, 8> lengthBytes{};
+  uint64_t bits = state.totalBits;
+  for (size_t i = 0; i < 8; ++i) {
+    lengthBytes[i] = std::byte(bits & 0xFFu);
+    bits >>= 8u;
+  }
+  update(std::span<const std::byte>(lengthBytes.data(), lengthBytes.size()));
+
+  std::array<uint8_t, 16> digest{};
+  auto write32 = [&](uint32_t value, size_t offset) {
+    digest[offset + 0] = uint8_t(value & 0xFFu);
+    digest[offset + 1] = uint8_t((value >> 8) & 0xFFu);
+    digest[offset + 2] = uint8_t((value >> 16) & 0xFFu);
+    digest[offset + 3] = uint8_t((value >> 24) & 0xFFu);
+  };
+  write32(state.a, 0);
+  write32(state.b, 4);
+  write32(state.c, 8);
+  write32(state.d, 12);
+
+  static const char* hex = "0123456789abcdef";
+  std::string result(32, '\0');
+  for (size_t i = 0; i < 16; ++i) {
+    result[i * 2] = hex[(digest[i] >> 4) & 0x0Fu];
+    result[i * 2 + 1] = hex[digest[i] & 0x0Fu];
+  }
+  return result;
+}
+
+struct TileXYZ {
+  int x = 0;
+  int y = 0;
+  int z = 0;
+  bool valid = false;
+};
+
+std::optional<int> parseInt(const std::string& value) {
+  if (value.empty()) {
+    return std::nullopt;
+  }
+  char* endPtr = nullptr;
+  long v = std::strtol(value.c_str(), &endPtr, 10);
+  if (endPtr == value.c_str() || *endPtr != '\0') {
+    return std::nullopt;
+  }
+  return static_cast<int>(v);
+}
+
+std::optional<std::string> getQueryParam(const std::string& url, const std::string& key) {
+  size_t queryPos = url.find('?');
+  if (queryPos == std::string::npos) {
+    return std::nullopt;
+  }
+  size_t pos = queryPos + 1;
+  while (pos < url.size()) {
+    size_t amp = url.find('&', pos);
+    size_t end = amp == std::string::npos ? url.size() : amp;
+    size_t eq = url.find('=', pos);
+    if (eq != std::string::npos && eq < end) {
+      std::string k = url.substr(pos, eq - pos);
+      if (k == key) {
+        return url.substr(eq + 1, end - eq - 1);
+      }
+    }
+    if (amp == std::string::npos) {
+      break;
+    }
+    pos = amp + 1;
+  }
+  return std::nullopt;
+}
+
+TileXYZ tryParseTileXYZ(const std::string& url) {
+  TileXYZ result;
+  auto qx = getQueryParam(url, "x");
+  auto qy = getQueryParam(url, "y");
+  auto qz = getQueryParam(url, "z");
+
+  if (!qx && !qy && !qz) {
+    qx = getQueryParam(url, "tilecol");
+    qy = getQueryParam(url, "tilerow");
+    qz = getQueryParam(url, "tilematrix");
+  }
+
+  if (qx && qy && qz) {
+    auto ix = parseInt(*qx);
+    auto iy = parseInt(*qy);
+    auto iz = parseInt(*qz);
+    if (ix && iy && iz) {
+      result.x = *ix;
+      result.y = *iy;
+      result.z = *iz;
+      result.valid = true;
+      return result;
+    }
+  }
+
+  std::vector<std::string> parts;
+  size_t start = 0;
+  while (start < url.size()) {
+    size_t slash = url.find('/', start);
+    size_t end = slash == std::string::npos ? url.size() : slash;
+    std::string part = url.substr(start, end - start);
+    if (!part.empty()) {
+      size_t query = part.find('?');
+      if (query != std::string::npos) {
+        part = part.substr(0, query);
+      }
+      size_t dot = part.find('.');
+      if (dot != std::string::npos) {
+        part = part.substr(0, dot);
+      }
+      parts.push_back(part);
+    }
+    if (slash == std::string::npos) {
+      break;
+    }
+    start = slash + 1;
+  }
+
+  if (parts.size() >= 3) {
+    const std::string& zStr = parts[parts.size() - 3];
+    const std::string& xStr = parts[parts.size() - 2];
+    const std::string& yStr = parts[parts.size() - 1];
+    auto iz = parseInt(zStr);
+    auto ix = parseInt(xStr);
+    auto iy = parseInt(yStr);
+    if (ix && iy && iz) {
+      result.x = *ix;
+      result.y = *iy;
+      result.z = *iz;
+      result.valid = true;
+    }
+  }
+
+  return result;
+}
+
+std::optional<std::vector<std::byte>> tryGetReplacementImage(
+    const std::string& md5,
+    const std::string& url,
+    const TileXYZ& xyz,
+    const std::shared_ptr<spdlog::logger>& pLogger) {
+  if (!g_tileMd5Callback) {
+    SPDLOG_LOGGER_INFO(pLogger, "TileMd5Callback not set");
+    return std::nullopt;
+  }
+
+  int size = g_tileMd5Callback(
+      md5.c_str(),
+      xyz.x,
+      xyz.y,
+      xyz.z,
+      url.c_str(),
+      nullptr,
+      0);
+  SPDLOG_LOGGER_INFO(pLogger, "TileMd5Callback size={}", size);
+  if (size <= 0) {
+    return std::nullopt;
+  }
+
+  std::vector<std::byte> buffer(static_cast<size_t>(size));
+  int written = g_tileMd5Callback(
+      md5.c_str(),
+      xyz.x,
+      xyz.y,
+      xyz.z,
+      url.c_str(),
+      reinterpret_cast<unsigned char*>(buffer.data()),
+      size);
+  SPDLOG_LOGGER_INFO(pLogger, "TileMd5Callback written={}", written);
+  if (written <= 0) {
+    return std::nullopt;
+  }
+  if (written != size) {
+    SPDLOG_LOGGER_INFO(
+        pLogger,
+        "TileMd5Callback size mismatch size={} written={}",
+        size,
+        written);
+    buffer.resize(static_cast<size_t>(written));
+  }
+  return buffer;
+}
+
+} // namespace
+
+void setTileMd5Callback(TileMd5CallbackC callback) {
+  g_tileMd5Callback = callback;
+}
 
 RasterOverlayTileProvider::RasterOverlayTileProvider(
     const CesiumUtility::IntrusivePointer<const RasterOverlay>& pCreator,
@@ -164,10 +514,12 @@ RasterOverlayTileProvider::loadTileImageFromUrl(
       ->get(this->getAsyncSystem(), url, headers)
       .thenInWorkerThread(
           [options = std::move(options),
+           pLogger = this->getLogger(),
            Ktx2TranscodeTargets =
                this->getOwner().getOptions().ktx2TranscodeTargets](
               std::shared_ptr<IAssetRequest>&& pRequest) mutable {
             CESIUM_TRACE("load image");
+            SPDLOG_LOGGER_INFO(pLogger, "RasterOverlayTileProvider load image url={}", pRequest->url());
             const IAssetResponse* pResponse = pRequest->response();
             if (pResponse == nullptr) {
               ErrorList errors;
@@ -221,8 +573,36 @@ RasterOverlayTileProvider::loadTileImageFromUrl(
 
             const std::span<const std::byte> data = pResponse->data();
 
+            std::span<const std::byte> imageData = data;
+            std::vector<std::byte> replacementData;
+            std::string md5 = computeMd5Hex(data);
+            TileXYZ xyz = tryParseTileXYZ(pRequest->url());
+            SPDLOG_LOGGER_INFO(
+                pLogger,
+                "RasterOverlayTileProvider md5={} xyz=({}, {}, {}) valid={} callback={}",
+                md5,
+                xyz.x,
+                xyz.y,
+                xyz.z,
+                xyz.valid,
+                g_tileMd5Callback ? "set" : "null");
+            auto replacement =
+                tryGetReplacementImage(md5, pRequest->url(), xyz, pLogger);
+            if (replacement && !replacement->empty()) {
+              replacementData = std::move(*replacement);
+              imageData = std::span<const std::byte>(
+                  replacementData.data(),
+                  replacementData.size());
+              SPDLOG_LOGGER_INFO(
+                  pLogger,
+                  "RasterOverlayTileProvider replacement applied length={}",
+                  replacementData.size());
+            } else {
+              SPDLOG_LOGGER_INFO(pLogger, "RasterOverlayTileProvider no replacement");
+            }
+
             CesiumGltfReader::ImageReaderResult loadedImage =
-                ImageDecoder::readImage(data, Ktx2TranscodeTargets);
+                ImageDecoder::readImage(imageData, Ktx2TranscodeTargets);
 
             if (!loadedImage.errors.empty()) {
               loadedImage.errors.push_back("Image url: " + pRequest->url());
@@ -243,3 +623,16 @@ RasterOverlayTileProvider::loadTileImageFromUrl(
 }
 
 } // namespace CesiumRasterOverlays
+
+extern "C" {
+
+#if defined(_WIN32)
+__declspec(dllexport)
+#endif
+void SetTileMd5Callback(
+    CesiumRasterOverlays::TileMd5CallbackC callback) {
+  spdlog::info("SetTileMd5Callback called callback={}", reinterpret_cast<const void*>(callback));
+  CesiumRasterOverlays::setTileMd5Callback(callback);
+}
+
+} // extern "C"

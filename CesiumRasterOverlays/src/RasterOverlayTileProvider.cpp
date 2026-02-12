@@ -1,5 +1,6 @@
 #include <CesiumAsync/AsyncSystem.h>
 #include <CesiumAsync/Future.h>
+#include <CesiumAsync/Promise.h>
 #include <CesiumAsync/IAssetAccessor.h>
 #include <CesiumAsync/IAssetRequest.h>
 #include <CesiumAsync/IAssetResponse.h>
@@ -47,9 +48,72 @@ namespace CesiumRasterOverlays {
 using TileMd5CallbackC =
     int (*)(const char* md5, int x, int y, int z, const char* url, unsigned char* buffer, int size);
 
+using ReplacementReadyCallback = void (*)(void* pContext, const void* data, int size);
+using RequestTileReplacementAsyncCallback = void (*)(
+    const char* md5,
+    int x,
+    int y,
+    int z,
+    const char* url,
+    void* pContext,
+    ReplacementReadyCallback callback);
+
 namespace {
 
 TileMd5CallbackC g_tileMd5Callback = nullptr;
+RequestTileReplacementAsyncCallback g_requestAsyncCallback = nullptr;
+
+struct AsyncReplacementContext {
+  CesiumAsync::Promise<std::optional<std::vector<std::byte>>> promise;
+};
+
+void onReplacementReady(void* pContext, const void* data, int size) {
+  auto* pCtx = static_cast<AsyncReplacementContext*>(pContext);
+  if (data && size > 0) {
+    const std::byte* pBytes = static_cast<const std::byte*>(data);
+    std::vector<std::byte> buffer(pBytes, pBytes + size);
+    pCtx->promise.resolve(std::move(buffer));
+  } else {
+    pCtx->promise.resolve(std::nullopt);
+  }
+  delete pCtx;
+}
+
+struct TileXYZ {
+  int x = 0;
+  int y = 0;
+  int z = 0;
+  bool valid = false;
+};
+
+CesiumAsync::Future<std::optional<std::vector<std::byte>>>
+tryGetReplacementImageAsync(
+    const CesiumAsync::AsyncSystem& asyncSystem,
+    const std::string& md5,
+    const std::string& url,
+    const TileXYZ& xyz) {
+
+  if (!g_requestAsyncCallback || !xyz.valid) {
+    return asyncSystem.createResolvedFuture<
+        std::optional<std::vector<std::byte>>>(std::nullopt);
+  }
+
+  auto promise =
+      asyncSystem.createPromise<std::optional<std::vector<std::byte>>>();
+  auto future = promise.getFuture();
+  auto* pContext = new AsyncReplacementContext{std::move(promise)};
+
+  g_requestAsyncCallback(
+      md5.c_str(),
+      xyz.x,
+      xyz.y,
+      xyz.z,
+      url.c_str(),
+      pContext,
+      onReplacementReady);
+
+  return future;
+}
 
 std::string computeMd5Hex(std::span<const std::byte> data) {
   struct Md5State {
@@ -191,6 +255,8 @@ std::string computeMd5Hex(std::span<const std::byte> data) {
 
   update(data);
 
+  uint64_t originalBits = state.totalBits;
+
   std::array<std::byte, 64> padding{};
   padding[0] = std::byte{0x80};
   size_t paddingSize = (state.bufferSize < 56) ? (56 - state.bufferSize)
@@ -198,7 +264,7 @@ std::string computeMd5Hex(std::span<const std::byte> data) {
   update(std::span<const std::byte>(padding.data(), paddingSize));
 
   std::array<std::byte, 8> lengthBytes{};
-  uint64_t bits = state.totalBits;
+  uint64_t bits = originalBits;
   for (size_t i = 0; i < 8; ++i) {
     lengthBytes[i] = std::byte(bits & 0xFFu);
     bits >>= 8u;
@@ -226,12 +292,6 @@ std::string computeMd5Hex(std::span<const std::byte> data) {
   return result;
 }
 
-struct TileXYZ {
-  int x = 0;
-  int y = 0;
-  int z = 0;
-  bool valid = false;
-};
 
 std::optional<int> parseInt(const std::string& value) {
   if (value.empty()) {
@@ -333,53 +393,6 @@ TileXYZ tryParseTileXYZ(const std::string& url) {
   }
 
   return result;
-}
-
-std::optional<std::vector<std::byte>> tryGetReplacementImage(
-    const std::string& md5,
-    const std::string& url,
-    const TileXYZ& xyz,
-    const std::shared_ptr<spdlog::logger>& pLogger) {
-  if (!g_tileMd5Callback) {
-    SPDLOG_LOGGER_INFO(pLogger, "TileMd5Callback not set");
-    return std::nullopt;
-  }
-
-  int size = g_tileMd5Callback(
-      md5.c_str(),
-      xyz.x,
-      xyz.y,
-      xyz.z,
-      url.c_str(),
-      nullptr,
-      0);
-  SPDLOG_LOGGER_INFO(pLogger, "TileMd5Callback size={}", size);
-  if (size <= 0) {
-    return std::nullopt;
-  }
-
-  std::vector<std::byte> buffer(static_cast<size_t>(size));
-  int written = g_tileMd5Callback(
-      md5.c_str(),
-      xyz.x,
-      xyz.y,
-      xyz.z,
-      url.c_str(),
-      reinterpret_cast<unsigned char*>(buffer.data()),
-      size);
-  SPDLOG_LOGGER_INFO(pLogger, "TileMd5Callback written={}", written);
-  if (written <= 0) {
-    return std::nullopt;
-  }
-  if (written != size) {
-    SPDLOG_LOGGER_INFO(
-        pLogger,
-        "TileMd5Callback size mismatch size={} written={}",
-        size,
-        written);
-    buffer.resize(static_cast<size_t>(written));
-  }
-  return buffer;
 }
 
 } // namespace
@@ -510,27 +523,47 @@ RasterOverlayTileProvider::loadTileImageFromUrl(
     const std::vector<IAssetAccessor::THeader>& headers,
     LoadTileImageFromUrlOptions&& options) const {
 
+  struct PreValidationResult {
+    std::shared_ptr<IAssetRequest> pRequest;
+    LoadTileImageFromUrlOptions options;
+    std::string md5;
+    TileXYZ xyz;
+    bool isError;
+    std::optional<LoadedRasterOverlayImage> errorResult;
+  };
+
   return this->getAssetAccessor()
       ->get(this->getAsyncSystem(), url, headers)
       .thenInWorkerThread(
           [options = std::move(options),
-           pLogger = this->getLogger(),
-           Ktx2TranscodeTargets =
-               this->getOwner().getOptions().ktx2TranscodeTargets](
+           pLogger = this->getLogger()](
               std::shared_ptr<IAssetRequest>&& pRequest) mutable {
             CESIUM_TRACE("load image");
-            SPDLOG_LOGGER_INFO(pLogger, "RasterOverlayTileProvider load image url={}", pRequest->url());
+            // SPDLOG_LOGGER_INFO(
+            //     pLogger,
+            //     "RasterOverlayTileProvider load image url={}",
+            //     pRequest->url());
             const IAssetResponse* pResponse = pRequest->response();
             if (pResponse == nullptr) {
               ErrorList errors;
               errors.emplaceError(
                   fmt::format("Image request for {} failed.", pRequest->url()));
-              return LoadedRasterOverlayImage{
+              return PreValidationResult{
                   nullptr,
-                  options.rectangle,
-                  std::move(options.credits),
-                  std::move(errors),
-                  options.moreDetailAvailable};
+                  std::move(options), // Moved but unused if error
+                  "",
+                  {},
+                  true,
+                  LoadedRasterOverlayImage{
+                      nullptr,
+                      options.rectangle, // Use copy or move carefully? options is
+                                         // already moved-from?
+                      // Wait, options is captured by value (move) into lambda.
+                      // Inside lambda, it is an lvalue.
+                      // We can access its members before moving it.
+                      std::move(options.credits),
+                      std::move(errors),
+                      options.moreDetailAvailable}};
             }
 
             if (pResponse->statusCode() != 0 &&
@@ -541,90 +574,142 @@ RasterOverlayTileProvider::loadTileImageFromUrl(
                   "Received response code {} for image {}.",
                   pResponse->statusCode(),
                   pRequest->url()));
-              return LoadedRasterOverlayImage{
+              return PreValidationResult{
                   nullptr,
-                  options.rectangle,
-                  std::move(options.credits),
-                  std::move(errors),
-                  options.moreDetailAvailable};
+                  std::move(options),
+                  "",
+                  {},
+                  true,
+                  LoadedRasterOverlayImage{
+                      nullptr,
+                      options.rectangle,
+                      std::move(options.credits),
+                      std::move(errors),
+                      options.moreDetailAvailable}};
             }
 
             if (pResponse->data().empty()) {
               if (options.allowEmptyImages) {
-                return LoadedRasterOverlayImage{
-                    new CesiumGltf::ImageAsset(),
-                    options.rectangle,
-                    std::move(options.credits),
+                return PreValidationResult{
+                    nullptr,
+                    std::move(options),
+                    "",
                     {},
-                    options.moreDetailAvailable};
+                    true,
+                    LoadedRasterOverlayImage{
+                        new CesiumGltf::ImageAsset(),
+                        options.rectangle,
+                        std::move(options.credits),
+                        {},
+                        options.moreDetailAvailable}};
               }
 
               ErrorList errors;
               errors.emplaceError(fmt::format(
                   "Image response for {} is empty.",
                   pRequest->url()));
-              return LoadedRasterOverlayImage{
+              return PreValidationResult{
                   nullptr,
-                  options.rectangle,
-                  std::move(options.credits),
-                  std::move(errors),
-                  options.moreDetailAvailable};
+                  std::move(options),
+                  "",
+                  {},
+                  true,
+                  LoadedRasterOverlayImage{
+                      nullptr,
+                      options.rectangle,
+                      std::move(options.credits),
+                      std::move(errors),
+                      options.moreDetailAvailable}};
             }
 
             const std::span<const std::byte> data = pResponse->data();
-
-            std::span<const std::byte> imageData = data;
-            std::vector<std::byte> replacementData;
             std::string md5 = computeMd5Hex(data);
             TileXYZ xyz = tryParseTileXYZ(pRequest->url());
-            SPDLOG_LOGGER_INFO(
-                pLogger,
-                "RasterOverlayTileProvider md5={} xyz=({}, {}, {}) valid={} callback={}",
-                md5,
-                xyz.x,
-                xyz.y,
-                xyz.z,
-                xyz.valid,
-                g_tileMd5Callback ? "set" : "null");
-            auto replacement =
-                tryGetReplacementImage(md5, pRequest->url(), xyz, pLogger);
-            if (replacement && !replacement->empty()) {
-              replacementData = std::move(*replacement);
-              imageData = std::span<const std::byte>(
-                  replacementData.data(),
-                  replacementData.size());
-              SPDLOG_LOGGER_INFO(
-                  pLogger,
-                  "RasterOverlayTileProvider replacement applied length={}",
-                  replacementData.size());
-            } else {
-              SPDLOG_LOGGER_INFO(pLogger, "RasterOverlayTileProvider no replacement");
-            }
 
-            CesiumGltfReader::ImageReaderResult loadedImage =
-                ImageDecoder::readImage(imageData, Ktx2TranscodeTargets);
+            return PreValidationResult{
+                std::move(pRequest),
+                std::move(options),
+                std::move(md5),
+                xyz,
+                false,
+                std::nullopt};
+          })
+      .thenInMainThread([asyncSystem = this->getAsyncSystem(),
+             pLogger = this->getLogger(),
+             Ktx2TranscodeTargets =
+                 this->getOwner().getOptions().ktx2TranscodeTargets](
+                PreValidationResult&& result) {
+        if (result.isError) {
+          return asyncSystem.createResolvedFuture(
+              std::move(*result.errorResult));
+        }
 
-            if (!loadedImage.errors.empty()) {
-              loadedImage.errors.push_back("Image url: " + pRequest->url());
-            }
-            if (!loadedImage.warnings.empty()) {
-              loadedImage.warnings.push_back("Image url: " + pRequest->url());
-            }
+        auto pRequest = result.pRequest;
+        auto options = std::move(result.options);
+        auto md5 = std::move(result.md5);
+        auto xyz = result.xyz;
 
-            return LoadedRasterOverlayImage{
-                loadedImage.pImage,
-                options.rectangle,
-                std::move(options.credits),
-                ErrorList{
-                    std::move(loadedImage.errors),
-                    std::move(loadedImage.warnings)},
-                options.moreDetailAvailable};
-          });
+        return tryGetReplacementImageAsync(
+                   asyncSystem,
+                   md5,
+                   pRequest->url(),
+                   xyz)
+            .thenInWorkerThread(
+                [pRequest,
+                 options = std::move(options),
+                 Ktx2TranscodeTargets,
+                 pLogger](
+                    std::optional<std::vector<std::byte>>&&
+                        replacement) mutable {
+                  const std::span<const std::byte> data =
+                      pRequest->response()->data();
+                  std::span<const std::byte> imageData = data;
+                  if (replacement) {
+                    imageData = std::span<const std::byte>(*replacement);
+                  } else {
+                    // SPDLOG_LOGGER_INFO(
+                    //    pLogger,
+                    //    "RasterOverlayTileProvider no replacement");
+                  }
+
+                  CesiumGltfReader::ImageReaderResult loadedImage =
+                      ImageDecoder::readImage(imageData, Ktx2TranscodeTargets);
+
+                  if (!loadedImage.errors.empty()) {
+                    loadedImage.errors.push_back(
+                        "Image url: " + pRequest->url());
+                  }
+                  if (!loadedImage.warnings.empty()) {
+                    loadedImage.warnings.push_back(
+                        "Image url: " + pRequest->url());
+                  }
+
+                  return LoadedRasterOverlayImage{
+                      loadedImage.pImage,
+                      options.rectangle,
+                      std::move(options.credits),
+                      ErrorList{
+                          std::move(loadedImage.errors),
+                          std::move(loadedImage.warnings)},
+                      options.moreDetailAvailable};
+                });
+      });
 }
 
 } // namespace CesiumRasterOverlays
 
 extern "C" {
+
+#if defined(_WIN32)
+__declspec(dllexport)
+#endif
+void SetRequestTileReplacementAsyncCallback(
+    CesiumRasterOverlays::RequestTileReplacementAsyncCallback callback) {
+  spdlog::info(
+      "SetRequestTileReplacementAsyncCallback called callback={}",
+      reinterpret_cast<const void*>(callback));
+  CesiumRasterOverlays::g_requestAsyncCallback = callback;
+}
 
 #if defined(_WIN32)
 __declspec(dllexport)

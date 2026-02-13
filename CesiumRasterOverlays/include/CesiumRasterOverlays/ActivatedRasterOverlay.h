@@ -1,6 +1,7 @@
 #pragma once
 
 #include <CesiumAsync/Future.h>
+#include <CesiumAsync/IAssetRequest.h>
 #include <CesiumAsync/Promise.h>
 #include <CesiumAsync/SharedFuture.h>
 #include <CesiumGeometry/Rectangle.h>
@@ -194,8 +195,17 @@ public:
       const glm::dvec2& targetScreenPixels);
 
   /**
-   * @brief Gets the number of bytes of tile data that are currently loaded.
+   * @brief Adds a request to the list of active requests.
+   *
+   * This method is called by the tile provider when a new request is created.
+   *
+   * @param pRequest The request to add.
    */
+  void addRequest(std::shared_ptr<CesiumAsync::IAssetRequest> pRequest);
+
+  /**
+   * @brief Gets the number of bytes of texture data that are currently loaded
+   * for this overlay.*/
   int64_t getTileDataBytes() const noexcept;
 
   /**
@@ -299,6 +309,9 @@ private:
 
   CesiumAsync::Promise<void> _readyPromise;
   CesiumAsync::SharedFuture<void> _readyEvent;
+
+  std::mutex _mutex;
+  std::vector<std::weak_ptr<CesiumAsync::IAssetRequest>> _requests;
 };
 
 } // namespace CesiumRasterOverlays

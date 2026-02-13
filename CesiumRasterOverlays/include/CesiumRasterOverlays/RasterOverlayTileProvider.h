@@ -263,6 +263,15 @@ public:
   virtual void
   addCredits(CesiumUtility::CreditReferencer& creditReferencer) noexcept;
 
+  /**
+   * @brief Sets a callback that is invoked when a new request is created.
+   */
+  void setRequestCallback(
+      std::function<void(std::shared_ptr<CesiumAsync::IAssetRequest>)>&&
+          callback) {
+    this->_requestCallback = std::move(callback);
+  }
+
 protected:
   /**
    * @brief Loads an image from a URL and optionally some request headers.
@@ -292,5 +301,7 @@ private:
   CesiumGeometry::Rectangle _coverageRectangle;
   std::optional<DestructionCompleteDetails> _destructionCompleteDetails;
   std::shared_ptr<CesiumUtility::CreditSource> _pCreditSource;
+  std::function<void(std::shared_ptr<CesiumAsync::IAssetRequest>)>
+      _requestCallback;
 };
 } // namespace CesiumRasterOverlays

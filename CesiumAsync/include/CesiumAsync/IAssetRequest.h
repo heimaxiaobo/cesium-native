@@ -40,6 +40,14 @@ public:
    * This method may be called from any thread.
    */
   virtual const IAssetResponse* response() const = 0;
+
+  /**
+   * @brief Cancels the request.
+   *
+   * This method may be called from any thread.
+   * If the request is already completed or canceled, this method does nothing.
+   */
+  virtual void cancel() {}
 };
 
 } // namespace CesiumAsync

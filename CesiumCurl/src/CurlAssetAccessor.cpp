@@ -214,6 +214,8 @@ public:
     return this->_response.get();
   }
 
+  void cancel() override {}
+
   void setResponse(std::unique_ptr<CurlAssetResponse> response) {
     this->_response = std::move(response);
   }

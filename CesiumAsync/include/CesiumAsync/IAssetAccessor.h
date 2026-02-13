@@ -62,6 +62,46 @@ public:
       const std::span<const std::byte>& contentPayload = {}) = 0;
 
   /**
+   * @brief Starts a new get request.
+   *
+   * @param asyncSystem The async system used to do work in threads.
+   * @param url The URL of the asset.
+   * @param headers The headers to include in the request.
+   * @param onCreated A callback that is invoked with the request object as soon
+   * as it is created.
+   * @return The in-progress asset request.
+   */
+  virtual CesiumAsync::Future<std::shared_ptr<IAssetRequest>> get(
+      const AsyncSystem& asyncSystem,
+      const std::string& url,
+      const std::vector<THeader>& headers,
+      std::function<void(std::shared_ptr<IAssetRequest>)>&& /*onCreated*/) {
+    return this->get(asyncSystem, url, headers);
+  }
+
+  /**
+   * @brief Starts a new request.
+   *
+   * @param asyncSystem The async system used to do work in threads.
+   * @param verb The HTTP verb to use.
+   * @param url The URL of the asset.
+   * @param headers The headers to include in the request.
+   * @param contentPayload The payload data to include in the request.
+   * @param onCreated A callback that is invoked with the request object as soon
+   * as it is created.
+   * @return The in-progress asset request.
+   */
+  virtual CesiumAsync::Future<std::shared_ptr<IAssetRequest>> request(
+      const AsyncSystem& asyncSystem,
+      const std::string& verb,
+      const std::string& url,
+      const std::vector<THeader>& headers,
+      const std::span<const std::byte>& contentPayload,
+      std::function<void(std::shared_ptr<IAssetRequest>)>&& /*onCreated*/) {
+    return this->request(asyncSystem, verb, url, headers, contentPayload);
+  }
+
+  /**
    * @brief Ticks the asset accessor system while the main thread is blocked.
    *
    * If the asset accessor is not dependent on the main thread to

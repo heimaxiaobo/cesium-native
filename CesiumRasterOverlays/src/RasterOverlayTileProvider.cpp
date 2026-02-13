@@ -533,7 +533,16 @@ RasterOverlayTileProvider::loadTileImageFromUrl(
   };
 
   return this->getAssetAccessor()
-      ->get(this->getAsyncSystem(), url, headers)
+      ->get(
+          this->getAsyncSystem(),
+          url,
+          headers,
+          [callback = this->_requestCallback](
+              std::shared_ptr<IAssetRequest> pRequest) {
+            if (callback) {
+              callback(std::move(pRequest));
+            }
+          })
       .thenInWorkerThread(
           [options = std::move(options),
            pLogger = this->getLogger()](

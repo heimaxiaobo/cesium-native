@@ -46,6 +46,21 @@ ActivatedRasterOverlay::ActivatedRasterOverlay(
       _readyEvent(this->_readyPromise.getFuture().share()) {}
 
 ActivatedRasterOverlay::~ActivatedRasterOverlay() noexcept {
+  SPDLOG_LOGGER_INFO(
+      spdlog::default_logger(),
+      "ActivatedRasterOverlay: Destroying, cancelling requests");
+  // Cancel all pending requests.
+  std::lock_guard<std::mutex> lock(this->_mutex);
+  for (auto& weakRequest : this->_requests) {
+    if (auto pRequest = weakRequest.lock()) {
+      SPDLOG_LOGGER_INFO(
+          spdlog::default_logger(),
+          "ActivatedRasterOverlay: Cancelling request for {}",
+          pRequest->url());
+      pRequest->cancel();
+    }
+  }
+
   // Explicitly release the placeholder first, because RasterOverlayTiles must
   // be destroyed before the tile provider that created them.
   if (this->_pPlaceholderTile) {
@@ -78,6 +93,17 @@ void ActivatedRasterOverlay::setTileProvider(
 
   bool hadValue = this->_pTileProvider != nullptr;
   this->_pTileProvider = pTileProvider;
+  if (this->_pTileProvider) {
+    this->_pTileProvider->setRequestCallback(
+        [weakThis =
+             CesiumUtility::IntrusivePointer<ActivatedRasterOverlay>(this)](
+            std::shared_ptr<CesiumAsync::IAssetRequest> pRequest) {
+          if (auto pThis = weakThis.get()) {
+            pThis->addRequest(std::move(pRequest));
+          }
+        });
+  }
+
   if (!hadValue && this->_pTileProvider != nullptr) {
     this->_readyPromise.resolve();
   }
@@ -115,6 +141,29 @@ IntrusivePointer<RasterOverlayTile> ActivatedRasterOverlay::getTile(
   }
 
   return new RasterOverlayTile(*this, targetScreenPixels, rectangle);
+}
+
+void ActivatedRasterOverlay::addRequest(
+    std::shared_ptr<CesiumAsync::IAssetRequest> pRequest) {
+  SPDLOG_LOGGER_INFO(
+      spdlog::default_logger(),
+      "ActivatedRasterOverlay: Adding request for {}",
+      pRequest->url());
+  std::lock_guard<std::mutex> lock(this->_mutex);
+
+  // Remove expired requests
+  for (size_t i = 0; i < this->_requests.size();) {
+    if (this->_requests[i].expired()) {
+      if (i != this->_requests.size() - 1) {
+        this->_requests[i] = std::move(this->_requests.back());
+      }
+      this->_requests.pop_back();
+    } else {
+      ++i;
+    }
+  }
+
+  this->_requests.emplace_back(std::move(pRequest));
 }
 
 int64_t ActivatedRasterOverlay::getTileDataBytes() const noexcept {

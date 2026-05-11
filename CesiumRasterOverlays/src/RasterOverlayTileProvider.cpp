@@ -29,7 +29,10 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -395,7 +398,130 @@ TileXYZ tryParseTileXYZ(const std::string& url) {
   return result;
 }
 
+std::mutex g_diskCacheMutex;
+std::string g_diskCacheRoot;
+const std::string g_diskCacheSourceId = "geovis";
+
+std::filesystem::path buildDiskCachePath(
+    const std::string& root,
+    const std::string& sourceId,
+    int x,
+    int y,
+    int z) {
+  return std::filesystem::path(root) / sourceId / std::to_string(z) /
+         std::to_string(x) / (std::to_string(y) + ".bo");
+}
+
+std::optional<std::vector<std::byte>> readDiskCacheInternal(
+    const std::string& root,
+    const std::string& sourceId,
+    int x,
+    int y,
+    int z) {
+  std::filesystem::path filePath =
+      buildDiskCachePath(root, sourceId, x, y, z);
+  std::error_code ec;
+  if (!std::filesystem::exists(filePath, ec) || ec) {
+    
+    return std::nullopt;
+  }
+
+  std::ifstream input(filePath, std::ios::binary);
+  if (!input) {
+    return std::nullopt;
+  }
+
+  input.seekg(0, std::ios::end);
+  std::streamsize size = input.tellg();
+  if (size <= 0) {
+    return std::nullopt;
+  }
+
+  input.seekg(0, std::ios::beg);
+  std::vector<std::byte> buffer(static_cast<size_t>(size));
+  if (!input.read(reinterpret_cast<char*>(buffer.data()), size)) {
+    return std::nullopt;
+  }
+
+  return buffer;
+}
+
+void writeDiskCacheInternal(
+    const std::string& root,
+    const std::string& sourceId,
+    int x,
+    int y,
+    int z,
+    const std::span<const std::byte>& data) {
+  if (data.empty()) {
+    return;
+  }
+
+  std::filesystem::path filePath =
+      buildDiskCachePath(root, sourceId, x, y, z);
+  std::error_code ec;
+  std::filesystem::create_directories(filePath.parent_path(), ec);
+  if (ec) {
+    return;
+  }
+
+  std::filesystem::path tmpPath = filePath;
+  tmpPath += ".tmp";
+  std::ofstream output(tmpPath, std::ios::binary | std::ios::trunc);
+  if (!output) {
+    return;
+  }
+
+  output.write(reinterpret_cast<const char*>(data.data()),
+               static_cast<std::streamsize>(data.size()));
+  output.close();
+  if (!output) {
+    std::filesystem::remove(tmpPath, ec);
+    return;
+  }
+
+  std::filesystem::rename(tmpPath, filePath, ec);
+  if (ec) {
+    std::filesystem::remove(tmpPath, ec);
+  }
+}
+
 } // namespace
+
+void setDiskCacheRoot(const std::string& root) {
+  std::lock_guard<std::mutex> lock(g_diskCacheMutex);
+  g_diskCacheRoot = root;
+}
+
+std::string getDiskCacheRoot() {
+  std::lock_guard<std::mutex> lock(g_diskCacheMutex);
+  return g_diskCacheRoot;
+}
+
+std::optional<std::vector<std::byte>> readDiskCacheForTile(
+    const std::string& sourceId,
+    int x,
+    int y,
+    int z) {
+  std::string root = getDiskCacheRoot();
+  if (root.empty()) {
+    return std::nullopt;
+  }
+  return readDiskCacheInternal(root, sourceId, x, y, z);
+}
+
+void writeDiskCacheForTile(
+    const std::string& sourceId,
+    int x,
+    int y,
+    int z,
+    const std::span<const std::byte>& data) {
+  std::string root = getDiskCacheRoot();
+  if (root.empty()) {
+    return;
+  }
+  writeDiskCacheInternal(root, sourceId, x, y, z, data);
+}
 
 void setTileMd5Callback(TileMd5CallbackC callback) {
   g_tileMd5Callback = callback;
@@ -532,9 +658,14 @@ RasterOverlayTileProvider::loadTileImageFromUrl(
     std::optional<LoadedRasterOverlayImage> errorResult;
   };
 
+  auto asyncSystem = this->getAsyncSystem();
+  auto Ktx2TranscodeTargets =
+      this->getOwner().getOptions().ktx2TranscodeTargets;
+
+  LoadTileImageFromUrlOptions optionsLocal = std::move(options);
   return this->getAssetAccessor()
       ->get(
-          this->getAsyncSystem(),
+          asyncSystem,
           url,
           headers,
           [callback = this->_requestCallback](
@@ -544,165 +675,159 @@ RasterOverlayTileProvider::loadTileImageFromUrl(
             }
           })
       .thenInWorkerThread(
-          [options = std::move(options),
-           pLogger = this->getLogger()](
+          [options = std::move(optionsLocal)](
               std::shared_ptr<IAssetRequest>&& pRequest) mutable {
-            CESIUM_TRACE("load image");
-            // SPDLOG_LOGGER_INFO(
-            //     pLogger,
-            //     "RasterOverlayTileProvider load image url={}",
-            //     pRequest->url());
-            const IAssetResponse* pResponse = pRequest->response();
-            if (pResponse == nullptr) {
-              ErrorList errors;
-              errors.emplaceError(
-                  fmt::format("Image request for {} failed.", pRequest->url()));
-              return PreValidationResult{
-                  nullptr,
-                  std::move(options), // Moved but unused if error
-                  "",
-                  {},
-                  true,
-                  LoadedRasterOverlayImage{
-                      nullptr,
-                      options.rectangle, // Use copy or move carefully? options is
-                                         // already moved-from?
-                      // Wait, options is captured by value (move) into lambda.
-                      // Inside lambda, it is an lvalue.
-                      // We can access its members before moving it.
-                      std::move(options.credits),
-                      std::move(errors),
-                      options.moreDetailAvailable}};
-            }
+                      CESIUM_TRACE("load image");
+                      const IAssetResponse* pResponse = pRequest->response();
+                      if (pResponse == nullptr) {
+                        ErrorList errors;
+                        errors.emplaceError(fmt::format(
+                            "Image request for {} failed.",
+                            pRequest->url()));
+                        return PreValidationResult{
+                            nullptr,
+                            std::move(options),
+                            "",
+                            {},
+                            true,
+                            LoadedRasterOverlayImage{
+                                nullptr,
+                                options.rectangle,
+                                std::move(options.credits),
+                                std::move(errors),
+                                options.moreDetailAvailable}};
+                      }
 
-            if (pResponse->statusCode() != 0 &&
-                (pResponse->statusCode() < 200 ||
-                 pResponse->statusCode() >= 300)) {
-              ErrorList errors;
-              errors.emplaceError(fmt::format(
-                  "Received response code {} for image {}.",
-                  pResponse->statusCode(),
-                  pRequest->url()));
-              return PreValidationResult{
-                  nullptr,
-                  std::move(options),
-                  "",
-                  {},
-                  true,
-                  LoadedRasterOverlayImage{
-                      nullptr,
-                      options.rectangle,
-                      std::move(options.credits),
-                      std::move(errors),
-                      options.moreDetailAvailable}};
-            }
+                      if (pResponse->statusCode() != 0 &&
+                          (pResponse->statusCode() < 200 ||
+                           pResponse->statusCode() >= 300)) {
+                        ErrorList errors;
+                        errors.emplaceError(fmt::format(
+                            "Received response code {} for image {}.",
+                            pResponse->statusCode(),
+                            pRequest->url()));
+                        return PreValidationResult{
+                            nullptr,
+                            std::move(options),
+                            "",
+                            {},
+                            true,
+                            LoadedRasterOverlayImage{
+                                nullptr,
+                                options.rectangle,
+                                std::move(options.credits),
+                                std::move(errors),
+                                options.moreDetailAvailable}};
+                      }
 
-            if (pResponse->data().empty()) {
-              if (options.allowEmptyImages) {
-                return PreValidationResult{
-                    nullptr,
-                    std::move(options),
-                    "",
-                    {},
-                    true,
-                    LoadedRasterOverlayImage{
-                        new CesiumGltf::ImageAsset(),
-                        options.rectangle,
-                        std::move(options.credits),
-                        {},
-                        options.moreDetailAvailable}};
-              }
+                      if (pResponse->data().empty()) {
+                        if (options.allowEmptyImages) {
+                          return PreValidationResult{
+                              nullptr,
+                              std::move(options),
+                              "",
+                              {},
+                              true,
+                              LoadedRasterOverlayImage{
+                                  new CesiumGltf::ImageAsset(),
+                                  options.rectangle,
+                                  std::move(options.credits),
+                                  {},
+                                  options.moreDetailAvailable}};
+                        }
 
-              ErrorList errors;
-              errors.emplaceError(fmt::format(
-                  "Image response for {} is empty.",
-                  pRequest->url()));
-              return PreValidationResult{
-                  nullptr,
-                  std::move(options),
-                  "",
-                  {},
-                  true,
-                  LoadedRasterOverlayImage{
-                      nullptr,
-                      options.rectangle,
-                      std::move(options.credits),
-                      std::move(errors),
-                      options.moreDetailAvailable}};
-            }
+                        ErrorList errors;
+                        errors.emplaceError(fmt::format(
+                            "Image response for {} is empty.",
+                            pRequest->url()));
+                        return PreValidationResult{
+                            nullptr,
+                            std::move(options),
+                            "",
+                            {},
+                            true,
+                            LoadedRasterOverlayImage{
+                                nullptr,
+                                options.rectangle,
+                                std::move(options.credits),
+                                std::move(errors),
+                                options.moreDetailAvailable}};
+                      }
 
-            const std::span<const std::byte> data = pResponse->data();
-            std::string md5 = computeMd5Hex(data);
-            TileXYZ xyz = tryParseTileXYZ(pRequest->url());
+                      const std::span<const std::byte> data =
+                          pResponse->data();
+                      std::string md5 = computeMd5Hex(data);
+                      TileXYZ xyz = tryParseTileXYZ(pRequest->url());
 
-            return PreValidationResult{
-                std::move(pRequest),
-                std::move(options),
-                std::move(md5),
-                xyz,
-                false,
-                std::nullopt};
+                      if (xyz.valid) {
+                        writeDiskCacheForTile(
+                            g_diskCacheSourceId,
+                            xyz.x,
+                            xyz.y,
+                            xyz.z,
+                            data);
+                      }
+
+                      return PreValidationResult{
+                          std::move(pRequest),
+                          std::move(options),
+                          std::move(md5),
+                          xyz,
+                          false,
+                          std::nullopt};
           })
-      .thenInMainThread([asyncSystem = this->getAsyncSystem(),
-             pLogger = this->getLogger(),
-             Ktx2TranscodeTargets =
-                 this->getOwner().getOptions().ktx2TranscodeTargets](
-                PreValidationResult&& result) {
-        if (result.isError) {
-          return asyncSystem.createResolvedFuture(
-              std::move(*result.errorResult));
-        }
 
-        auto pRequest = result.pRequest;
-        auto options = std::move(result.options);
-        auto md5 = std::move(result.md5);
-        auto xyz = result.xyz;
+      .thenInMainThread(
+          [asyncSystem,
+           Ktx2TranscodeTargets](PreValidationResult&& result) {
+            if (result.isError) {
+              return asyncSystem.createResolvedFuture(
+                  std::move(*result.errorResult));
+            }
 
-        return tryGetReplacementImageAsync(
-                   asyncSystem,
-                   md5,
-                   pRequest->url(),
-                   xyz)
-            .thenInWorkerThread(
-                [pRequest,
-                 options = std::move(options),
-                 Ktx2TranscodeTargets,
-                 pLogger](
-                    std::optional<std::vector<std::byte>>&&
-                        replacement) mutable {
-                  const std::span<const std::byte> data =
-                      pRequest->response()->data();
-                  std::span<const std::byte> imageData = data;
-                  if (replacement) {
-                    imageData = std::span<const std::byte>(*replacement);
-                  } else {
-                    // SPDLOG_LOGGER_INFO(
-                    //    pLogger,
-                    //    "RasterOverlayTileProvider no replacement");
-                  }
+            auto pRequest = result.pRequest;
+            auto options = std::move(result.options);
+            auto md5 = std::move(result.md5);
+            auto xyz = result.xyz;
 
-                  CesiumGltfReader::ImageReaderResult loadedImage =
-                      ImageDecoder::readImage(imageData, Ktx2TranscodeTargets);
+            return tryGetReplacementImageAsync(asyncSystem, md5, pRequest->url(), xyz)
+                .thenInWorkerThread(
+                    [pRequest,
+                     options = std::move(options),
+                     Ktx2TranscodeTargets](
+                        std::optional<std::vector<std::byte>>&& replacement)
+                        mutable {
+                      const std::span<const std::byte> data =
+                          pRequest->response()->data();
+                      std::span<const std::byte> imageData = data;
+                      if (replacement) {
+                        imageData = std::span<const std::byte>(*replacement);
+                      }
 
-                  if (!loadedImage.errors.empty()) {
-                    loadedImage.errors.push_back(
-                        "Image url: " + pRequest->url());
-                  }
-                  if (!loadedImage.warnings.empty()) {
-                    loadedImage.warnings.push_back(
-                        "Image url: " + pRequest->url());
-                  }
+                      CesiumGltfReader::ImageReaderResult loadedImage =
+                          ImageDecoder::readImage(
+                              imageData,
+                              Ktx2TranscodeTargets);
 
-                  return LoadedRasterOverlayImage{
-                      loadedImage.pImage,
-                      options.rectangle,
-                      std::move(options.credits),
-                      ErrorList{
-                          std::move(loadedImage.errors),
-                          std::move(loadedImage.warnings)},
-                      options.moreDetailAvailable};
-                });
-      });
+                      if (!loadedImage.errors.empty()) {
+                        loadedImage.errors.push_back(
+                            "Image url: " + pRequest->url());
+                      }
+                      if (!loadedImage.warnings.empty()) {
+                        loadedImage.warnings.push_back(
+                            "Image url: " + pRequest->url());
+                      }
+
+                      return LoadedRasterOverlayImage{
+                          loadedImage.pImage,
+                          options.rectangle,
+                          std::move(options.credits),
+                          ErrorList{
+                              std::move(loadedImage.errors),
+                              std::move(loadedImage.warnings)},
+                          options.moreDetailAvailable};
+                    });
+          });
 }
 
 } // namespace CesiumRasterOverlays
@@ -727,6 +852,13 @@ void SetTileMd5Callback(
     CesiumRasterOverlays::TileMd5CallbackC callback) {
   spdlog::info("SetTileMd5Callback called callback={}", reinterpret_cast<const void*>(callback));
   CesiumRasterOverlays::setTileMd5Callback(callback);
+}
+
+#if defined(_WIN32)
+__declspec(dllexport)
+#endif
+void SetRasterOverlayDiskCacheRoot(const char* root) {
+  CesiumRasterOverlays::setDiskCacheRoot(root ? root : "");
 }
 
 } // extern "C"
